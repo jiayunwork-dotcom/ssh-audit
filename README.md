@@ -262,6 +262,7 @@ For convenience, a web front-end on top of the command-line tool is available at
  - Added `-V`/`--version` flag to print version and terminate; credit [Christian Krause](https://github.com/wookietreiber).
  - Added `mlkem768x25519-sha256` and `sntrup761x25519-sha512` to default kex list for client tests to resolve warning message; credit [Denny Page](https://github.com/dennypage).
  - Added 3 new host keys: `ssh-mldsa44-ed25519`, `ssh-mldsa87-p384`, `ssh-mldsa44-ed25519-cert`.
+ - JSON output (`build_struct()` with `cipher_order=True`) now includes a `cipher_order` field containing the negotiated cipher algorithm lists in both directions (`client_to_server` and `server_to_client`), frozen at export time.  Policies created with `Policy.create_cipher_order()` merge these observations into `cipher_order.client_to_server` and `cipher_order.server_to_client` directives: targets may offer subsets of the approved algorithms, but cannot reverse the established ordering, even across multiple audit rounds.
 
 ### v3.9.0 (2026-07-04)
  - BIG THANKS to [realmiwi](https://github.com/realmiwi) for being the project's *very first sponsor!!*

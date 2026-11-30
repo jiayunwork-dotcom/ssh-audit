@@ -22,10 +22,12 @@
    THE SOFTWARE.
 """
 import copy
+import heapq
 import json
+import re
 import sys
 
-from typing import Dict, List, Tuple
+from typing import Dict, List, Set, Tuple
 from typing import Optional, Any, Union, cast
 from datetime import date
 
@@ -39,6 +41,11 @@ from ssh_audit.ssh2_kex import SSH2_Kex
 # Validates policy files and performs policy testing
 class Policy:
 
+    # The two directions tracked by cipher order policies, and their corresponding policy-file keys.
+    CIPHER_ORDER_DIRECTIONS: Tuple[str, ...] = ('client_to_server', 'server_to_client')
+    CIPHER_ORDER_KEYS: Tuple[str, ...] = ('cipher_order.client_to_server', 'cipher_order.server_to_client')
+
+
     WARNING_DEPRECATED_DIRECTIVES = "\nWARNING: this policy is using deprecated features.  Future versions of ssh-audit may remove support for them.  Re-generating the policy file is perhaps the most straight-forward way of resolving this issue.  Manually converting the 'hostkey_size_*', 'cakey_size_*', and 'dh_modulus_size_*' directives into the new format is another option.\n"
 
     def __init__(self, policy_file: Optional[str] = None, policy_data: Optional[str] = None, manual_load: bool = False, json_output: bool = False) -> None:
@@ -51,6 +58,8 @@ class Policy:
         self._kex: Optional[List[str]] = None
         self._ciphers: Optional[List[str]] = None
         self._macs: Optional[List[str]] = None
+        # Holds the approved cipher ordering per direction when a cipher order policy is enabled; None means the feature is not in use.
+        self._cipher_order: Optional[Dict[str, List[str]]] = None
         self._hostkey_sizes: Optional[Dict[str, Dict[str, Union[int, str, bytes]]]] = None
         self._dh_modulus_sizes: Optional[Dict[str, int]] = None
         self._server_policy = True
@@ -117,7 +126,7 @@ class Policy:
             key = key.strip()
             val = val.strip()
 
-            if key not in ['name', 'version', 'banner', 'compressions', 'host keys', 'optional host keys', 'key exchanges', 'ciphers', 'macs', 'client policy', 'host_key_sizes', 'dh_modulus_sizes', 'allow_algorithm_subset_and_reordering', 'allow_hostkey_subset_and_reordering', 'allow_larger_keys'] and not key.startswith('hostkey_size_') and not key.startswith('cakey_size_') and not key.startswith('dh_modulus_size_'):
+            if key not in ['name', 'version', 'banner', 'compressions', 'host keys', 'optional host keys', 'key exchanges', 'ciphers', 'macs', 'client policy', 'host_key_sizes', 'dh_modulus_sizes', 'allow_algorithm_subset_and_reordering', 'allow_hostkey_subset_and_reordering', 'allow_larger_keys', Policy.CIPHER_ORDER_KEYS[0], Policy.CIPHER_ORDER_KEYS[1]] and not key.startswith('hostkey_size_') and not key.startswith('cakey_size_') and not key.startswith('dh_modulus_size_'):
                 raise ValueError("invalid field found in policy: %s" % line)
 
             if key in ['name', 'banner']:
@@ -140,7 +149,7 @@ class Policy:
             elif key == 'version':
                 self._version = val
 
-            elif key in ['compressions', 'host keys', 'optional host keys', 'key exchanges', 'ciphers', 'macs']:
+            elif key in ['compressions', 'host keys', 'optional host keys', 'key exchanges', 'ciphers', 'macs', Policy.CIPHER_ORDER_KEYS[0], Policy.CIPHER_ORDER_KEYS[1]]:
                 try:
                     algs = val.split(',')
                 except ValueError:
@@ -162,6 +171,13 @@ class Policy:
                     self._ciphers = algs
                 elif key == 'macs':
                     self._macs = algs
+                else:
+                    if self._cipher_order is None:
+                        self._cipher_order = {}
+                    if key == Policy.CIPHER_ORDER_KEYS[0]:
+                        self._cipher_order[Policy.CIPHER_ORDER_DIRECTIONS[0]] = algs
+                    else:
+                        self._cipher_order[Policy.CIPHER_ORDER_DIRECTIONS[1]] = algs
 
             elif key.startswith('hostkey_size_'):  # Old host key size format.
                 print(Policy.WARNING_DEPRECATED_DIRECTIVES, file=self._warning_target)  # Warn the user that the policy file is using deprecated directives.
@@ -217,6 +233,13 @@ class Policy:
                 self._allow_hostkey_subset_and_reordering = True
             elif key == 'allow_larger_keys' and val.lower() == 'true':
                 self._allow_larger_keys = True
+
+        # A cipher order policy must define both directions, each as a non-empty list of unique, non-empty algorithm names.
+        if self._cipher_order is not None:
+            if set(self._cipher_order.keys()) != set(Policy.CIPHER_ORDER_DIRECTIONS):
+                raise ValueError('a cipher order policy must define both cipher_order.client_to_server and cipher_order.server_to_client')
+            for direction in Policy.CIPHER_ORDER_DIRECTIONS:
+                self._cipher_order[direction] = Policy._validate_cipher_order_direction(direction, self._cipher_order[direction])
 
         if self._name is None:
             raise ValueError('The policy does not have a name field.')
@@ -338,8 +361,148 @@ macs = %s
         return policy_data
 
 
+    @staticmethod
+    def _validate_cipher_order_direction(direction: str, cipher_list: Any) -> List[str]:
+        '''Validates one observed or configured direction: it must be a non-empty list of unique, non-empty strings.'''
+
+        if not isinstance(cipher_list, list) or len(cipher_list) == 0:
+            raise ValueError('cipher order for direction %s must be a non-empty list' % direction)
+
+        seen: Set[str] = set()
+        normalized: List[str] = []
+        for cipher in cipher_list:
+            if not isinstance(cipher, str) or len(cipher) == 0:
+                raise ValueError('cipher order entries for direction %s must be non-empty strings' % direction)
+            if cipher in seen:
+                raise ValueError('cipher order for direction %s contains a duplicate entry: %s' % (direction, cipher))
+            seen.add(cipher)
+            normalized.append(cipher)
+
+        return normalized
+
+
+    @staticmethod
+    def _build_cipher_order_graph(direction: str, observations: List[Any]) -> Dict[str, Set[str]]:
+        '''Builds the directed graph of ordering constraints for one direction (an edge a -> b means a must precede b).'''
+
+        graph: Dict[str, Set[str]] = {}
+        for observation in observations:
+            if not isinstance(observation, dict):
+                raise ValueError('each observation must be a dictionary containing both cipher order directions')
+            if direction not in observation:
+                raise ValueError('observation is missing cipher order direction: %s' % direction)
+
+            cipher_list = Policy._validate_cipher_order_direction(direction, observation[direction])
+
+            for cipher in cipher_list:
+                if cipher not in graph:
+                    graph[cipher] = set()
+
+            # Adjacent entries suffice: transitivity covers the remaining relationships.
+            for i in range(1, len(cipher_list)):
+                graph[cipher_list[i - 1]].add(cipher_list[i])
+
+        return graph
+
+
+    @staticmethod
+    def _topological_cipher_order(direction: str, graph: Dict[str, Set[str]]) -> List[str]:
+        '''Returns a deterministic total ordering of the graph, or raises ValueError if it contains a cycle.'''
+
+        indegree: Dict[str, int] = {cipher: 0 for cipher in graph}
+        for successors in graph.values():
+            for successor in successors:
+                indegree[successor] += 1
+
+        # A heap makes the output independent of the order in which observations were supplied.
+        heap = [cipher for cipher, degree in indegree.items() if degree == 0]
+        heapq.heapify(heap)
+        ordered: List[str] = []
+
+        while len(heap) > 0:
+            cipher = heapq.heappop(heap)
+            ordered.append(cipher)
+            for successor in graph[cipher]:
+                indegree[successor] -= 1
+                if indegree[successor] == 0:
+                    heapq.heappush(heap, successor)
+
+        if len(ordered) != len(graph):
+            raise ValueError('cipher order for direction %s contains a cycle' % direction)
+
+        return ordered
+
+
+    @staticmethod
+    def create_cipher_order(name: str, observations: List[Dict[str, List[str]]]) -> str:
+        '''Merges the cipher_order dictionaries of one or more build_struct() reports into loadable policy text.
+
+        Ordering relationships are accumulated across every report (and across calls via the merged output), and
+        the resulting approved set and ordering are independent of how the reports were ordered or repeated.'''
+
+        if not isinstance(name, str) or re.fullmatch(r'[A-Za-z0-9-]+', name) is None:
+            raise ValueError('cipher order policy name must be a non-empty string containing only alphanumeric characters and hyphens: %r' % name)
+        if not isinstance(observations, list) or len(observations) == 0:
+            raise ValueError('at least one cipher order observation must be provided')
+        for observation in observations:
+            if not isinstance(observation, dict):
+                raise ValueError('each cipher order observation must be a dictionary with both directions')
+            if set(observation.keys()) != set(Policy.CIPHER_ORDER_DIRECTIONS):
+                raise ValueError('each cipher order observation must contain exactly the client_to_server and server_to_client directions')
+
+        ordered_directions: Dict[str, List[str]] = {}
+        for direction in Policy.CIPHER_ORDER_DIRECTIONS:
+            graph = Policy._build_cipher_order_graph(direction, observations)
+            ordered_directions[direction] = Policy._topological_cipher_order(direction, graph)
+
+        policy_data = '''#
+# Cipher order policy "%s"
+#
+# The name of this policy (displayed in the output during scans).  Must be in quotes.
+name = "%s"
+
+# The version of this policy.  Not parsed, and may be any value, including strings.
+version = 1
+
+# The approved cipher algorithms and their required ordering for the client-to-server direction.  A target may implement a subset of this list, but the algorithms it does offer must remain in this order.
+cipher_order.client_to_server = %s
+
+# The approved cipher algorithms and their required ordering for the server-to-client direction.  A target may implement a subset of this list, but the algorithms it does offer must remain in this order.
+cipher_order.server_to_client = %s
+''' % (name, name, ', '.join(ordered_directions[Policy.CIPHER_ORDER_DIRECTIONS[0]]), ', '.join(ordered_directions[Policy.CIPHER_ORDER_DIRECTIONS[1]]))
+
+        return policy_data
+
+
+    @staticmethod
+    def _cipher_order_matches(approved: List[str], actual: List[str]) -> bool:
+        '''Returns True if the actual cipher list is a valid, in-order subset of the approved list.'''
+
+        # The actual list must be non-empty, contain no duplicates, and only use approved names.
+        if len(actual) == 0 or len(set(actual)) != len(actual):
+            return False
+        approved_set = set(approved)
+        for cipher in actual:
+            if cipher not in approved_set:
+                return False
+
+        # Every remaining algorithm must keep its approved position, even if intervening algorithms are missing.
+        positions = {cipher: i for i, cipher in enumerate(approved)}
+        previous_position = -1
+        for cipher in actual:
+            current_position = positions[cipher]
+            if current_position <= previous_position:
+                return False
+            previous_position = current_position
+
+        return True
+
+
     def evaluate(self, banner: Optional['Banner'], kex: Optional['SSH2_Kex']) -> Tuple[bool, List[Dict[str, str]], str]:
         '''Evaluates a server configuration against this policy.  Returns a tuple of a boolean (True if server adheres to policy) and an array of strings that holds error messages.'''
+
+        # Errors are per-evaluation: repeated or interleaved evaluations of the same policy never accumulate stale results.
+        self._errors = []
 
         ret = True
 
@@ -350,6 +513,11 @@ macs = %s
 
         # All subsequent tests require a valid kex, so end here if we don't have one.
         if kex is None:
+            # A missing kex fails every enabled cipher order direction.
+            if self._cipher_order is not None:
+                ret = False
+                for direction in Policy.CIPHER_ORDER_DIRECTIONS:
+                    self._append_error('cipher_order.%s' % direction, self._cipher_order[direction], None, [])
             error_list, error_str = self._get_errors()
             return ret, error_list, error_str
 
@@ -454,6 +622,17 @@ macs = %s
             elif kex.server.mac != self._macs:
                 ret = False
                 self._append_error('MACs', self._macs, None, kex.server.mac)
+
+        # Checking cipher order in both directions.
+        if self._cipher_order is not None:
+            direction_lists = (
+                (Policy.CIPHER_ORDER_DIRECTIONS[0], kex.client.encryption),
+                (Policy.CIPHER_ORDER_DIRECTIONS[1], kex.server.encryption),
+            )
+            for direction, actual_ciphers in direction_lists:
+                if not Policy._cipher_order_matches(self._cipher_order[direction], actual_ciphers):
+                    ret = False
+                    self._append_error('cipher_order.%s' % direction, self._cipher_order[direction], None, actual_ciphers)
 
         if self._dh_modulus_sizes is not None:
             dh_modulus_types = list(self._dh_modulus_sizes.keys())
