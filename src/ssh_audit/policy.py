@@ -21,6 +21,7 @@
    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
    THE SOFTWARE.
 """
+import base64
 import copy
 import heapq
 import json
@@ -39,11 +40,22 @@ from ssh_audit.ssh2_kex import SSH2_Kex
 
 
 # Validates policy files and performs policy testing
-class Policy:
+class Policy:  # pylint: disable=too-many-instance-attributes
 
     # The two directions tracked by cipher order policies, and their corresponding policy-file keys.
     CIPHER_ORDER_DIRECTIONS: Tuple[str, ...] = ('client_to_server', 'server_to_client')
     CIPHER_ORDER_KEYS: Tuple[str, ...] = ('cipher_order.client_to_server', 'cipher_order.server_to_client')
+
+    # Prefixes for the directives used in composed policy files.  "compose" declares the composition (its value is
+    # the composition name); "layer.<id>" maps a layer id to the content index of a plain policy; and
+    # "layer_content.<n>" holds the base64-encoded text of the n-th distinct plain policy.  Deduplicating layer
+    # content by index keeps the output small when many layer ids refer to identical policies.
+    COMPOSE_FLAG_KEY = 'compose'
+    COMPOSE_LAYER_PREFIX = 'layer.'
+    COMPOSE_CONTENT_PREFIX = 'layer_content.'
+
+    # A layer id is a non-empty run of ASCII letters, digits, or hyphens.
+    _LAYER_ID_RE = re.compile(r'[A-Za-z0-9-]+')
 
 
     WARNING_DEPRECATED_DIRECTIVES = "\nWARNING: this policy is using deprecated features.  Future versions of ssh-audit may remove support for them.  Re-generating the policy file is perhaps the most straight-forward way of resolving this issue.  Manually converting the 'hostkey_size_*', 'cakey_size_*', and 'dh_modulus_size_*' directives into the new format is another option.\n"
@@ -69,9 +81,22 @@ class Policy:
         self._errors: List[Any] = []
         self._updated_builtin_policy_available = False  # If True, an outdated built-in policy was loaded.
 
+        # When this policy is a composition, this holds the (layer id, plain Policy) pairs sorted by layer id.
+        # Each layer's plain policy text is embedded in the composition itself, so evaluation is unaffected by
+        # later changes to (or deletion of) the files the layers were originally read from.
+        self._composed_layers: List[Tuple[str, 'Policy']] = []
+        self._is_composed = False
+
+        # Raw composition directives, collected while parsing and resolved after all lines are read.
+        self._compose_flag: Optional[str] = None
+        self._compose_layer_refs: Dict[str, int] = {}  # Layer id -> index into _compose_contents.
+        self._compose_contents: Dict[int, str] = {}  # Content index -> base64-encoded plain policy text.
+        self._plain_field_seen = False  # True if any non-composition directive appeared.
+
         self._name_and_version: str = ''
 
         # If invoked while JSON output is expected, send warnings to stderr instead of stdout (which would corrupt the JSON output).
+        self._json_output = json_output
         if json_output:
             self._warning_target = sys.stderr
         else:
@@ -119,6 +144,8 @@ class Policy:
             key = None
             val = None
             try:
+                # Embedded layer content is base64 with padding stripped, so it never contains '='; the strict
+                # two-way split used for plain policies therefore remains valid for compositions too.
                 key, val = line.split('=')
             except ValueError as ve:
                 raise ValueError("could not parse line: %s" % line) from ve
@@ -126,7 +153,17 @@ class Policy:
             key = key.strip()
             val = val.strip()
 
-            if key not in ['name', 'version', 'banner', 'compressions', 'host keys', 'optional host keys', 'key exchanges', 'ciphers', 'macs', 'client policy', 'host_key_sizes', 'dh_modulus_sizes', 'allow_algorithm_subset_and_reordering', 'allow_hostkey_subset_and_reordering', 'allow_larger_keys', Policy.CIPHER_ORDER_KEYS[0], Policy.CIPHER_ORDER_KEYS[1]] and not key.startswith('hostkey_size_') and not key.startswith('cakey_size_') and not key.startswith('dh_modulus_size_'):
+            is_compose_key = False
+            if key == Policy.COMPOSE_FLAG_KEY:
+                is_compose_key = True
+            elif key.startswith(Policy.COMPOSE_LAYER_PREFIX):
+                is_compose_key = True
+            elif key.startswith(Policy.COMPOSE_CONTENT_PREFIX):
+                is_compose_key = True
+            if not is_compose_key:
+                self._plain_field_seen = True
+
+            if key not in ['name', 'version', 'banner', 'compressions', 'host keys', 'optional host keys', 'key exchanges', 'ciphers', 'macs', 'client policy', 'host_key_sizes', 'dh_modulus_sizes', 'allow_algorithm_subset_and_reordering', 'allow_hostkey_subset_and_reordering', 'allow_larger_keys', Policy.CIPHER_ORDER_KEYS[0], Policy.CIPHER_ORDER_KEYS[1]] and not key.startswith('hostkey_size_') and not key.startswith('cakey_size_') and not key.startswith('dh_modulus_size_') and not is_compose_key:
                 raise ValueError("invalid field found in policy: %s" % line)
 
             if key in ['name', 'banner']:
@@ -145,6 +182,9 @@ class Policy:
                     self._name = val
                 elif key == 'banner':
                     self._banner = val
+
+            elif key.startswith(Policy.COMPOSE_LAYER_PREFIX) or key.startswith(Policy.COMPOSE_CONTENT_PREFIX) or key == Policy.COMPOSE_FLAG_KEY:
+                Policy._parse_compose_field(self, key, val)
 
             elif key == 'version':
                 self._version = val
@@ -241,12 +281,177 @@ class Policy:
             for direction in Policy.CIPHER_ORDER_DIRECTIONS:
                 self._cipher_order[direction] = Policy._validate_cipher_order_direction(direction, self._cipher_order[direction])
 
-        if self._name is None:
-            raise ValueError('The policy does not have a name field.')
-        if self._version is None:
-            raise ValueError('The policy does not have a version field.')
+        # Resolve a composition, if one was described by the input.  This must happen before the name/version checks,
+        # since a composition is not itself a plain policy and does not carry those fields in the usual way.
+        if self._compose_flag is not None or len(self._compose_layer_refs) > 0 or len(self._compose_contents) > 0:
+            Policy._finalize_composition(self)
 
-        self._name_and_version = "%s (version %s)" % (self._name, self._version)
+        if self._is_composed:
+            self._name_and_version = self._name if self._name is not None else ''
+        else:
+            if self._name is None:
+                raise ValueError('The policy does not have a name field.')
+            if self._version is None:
+                raise ValueError('The policy does not have a version field.')
+
+            self._name_and_version = "%s (version %s)" % (self._name, self._version)
+
+
+    @staticmethod
+    def _validate_layer_id(layer_id: Any) -> str:
+        '''Returns the layer id if it is a non-empty string made of ASCII letters, digits, or hyphens; otherwise raises ValueError.'''
+        if not isinstance(layer_id, str) or Policy._LAYER_ID_RE.fullmatch(layer_id) is None:
+            raise ValueError('layer id must be a non-empty string containing only ASCII letters, digits, or hyphens: %r' % (layer_id,))
+        return layer_id
+
+
+    @staticmethod
+    def _encode_layer_text(text: str) -> str:
+        '''Base64-encodes plain policy text so it fits on a single line of the composition.'''
+        return base64.b64encode(text.encode('utf-8')).decode('ascii').rstrip('=')
+
+
+    @staticmethod
+    def _decode_layer_text(text: str) -> str:
+        '''Decodes base64-encoded plain policy text; raises ValueError on malformed input.'''
+        try:
+            # Restore any padding that _encode_layer_text() strips.
+            padded = text + ('=' * (-len(text) % 4))
+            return base64.b64decode(padded.encode('ascii'), validate=True).decode('utf-8')
+        except (ValueError, UnicodeError) as e:
+            raise ValueError('could not decode embedded layer policy text: %s' % str(e)) from e
+
+
+    @staticmethod
+    def _parse_compose_field(policy: 'Policy', key: str, val: str) -> None:  # pylint: disable=protected-access
+        '''Collects one composition directive into the raw structures, validating its syntax.'''
+        if key == Policy.COMPOSE_FLAG_KEY:
+            if policy._compose_flag is not None:
+                raise ValueError('duplicate compose directive')
+            policy._compose_flag = val
+        elif key.startswith(Policy.COMPOSE_LAYER_PREFIX):
+            layer_id = key[len(Policy.COMPOSE_LAYER_PREFIX):]
+            Policy._validate_layer_id(layer_id)
+            if layer_id in policy._compose_layer_refs:
+                raise ValueError('duplicate layer id: %s' % layer_id)
+            try:
+                content_index = int(val)
+            except ValueError as e:
+                raise ValueError('layer %s does not reference a valid content index: %s' % (layer_id, val)) from e
+            policy._compose_layer_refs[layer_id] = content_index
+        else:
+            index_str = key[len(Policy.COMPOSE_CONTENT_PREFIX):]
+            try:
+                content_index = int(index_str)
+            except ValueError as e:
+                raise ValueError('invalid layer content index: %s' % index_str) from e
+            if content_index in policy._compose_contents:
+                raise ValueError('duplicate layer content index: %d' % content_index)
+            policy._compose_contents[content_index] = val
+
+
+    @staticmethod
+    def _load_plain_policy_text(text: str, json_output: bool = False) -> 'Policy':
+        '''Loads plain policy text, rejecting compositions and anything that is not a valid plain policy.'''
+        plain = Policy(policy_data=text, json_output=json_output)
+        if plain._is_composed:  # pylint: disable=protected-access
+            raise ValueError('nested policies are not supported')
+        return plain
+
+
+    @staticmethod
+    def _finalize_composition(policy: 'Policy') -> None:  # pylint: disable=protected-access
+        '''Resolves the raw composition directives into validated, sorted (layer id, Policy) pairs.'''
+        if policy._compose_flag is None:
+            raise ValueError('composition is missing the compose directive')
+        if len(policy._compose_flag) == 0:
+            raise ValueError('composition name must be a non-empty string')
+        if policy._plain_field_seen:
+            raise ValueError('a composition cannot mix in plain policy fields')
+        if len(policy._compose_layer_refs) == 0:
+            raise ValueError('a composition must define at least one layer')
+
+        # Every content index must be referenced by some layer; unreferenced content is a malformed composition.
+        referenced = set(policy._compose_layer_refs.values())
+        if referenced != set(policy._compose_contents.keys()):
+            raise ValueError('composition contains layer content that is not referenced by any layer')
+
+        layers: List[Tuple[str, 'Policy']] = []
+        for layer_id in sorted(policy._compose_layer_refs.keys()):
+            content_index = policy._compose_layer_refs[layer_id]
+            if content_index not in policy._compose_contents:
+                raise ValueError('layer %s references missing content index %d' % (layer_id, content_index))
+            plain_text = Policy._decode_layer_text(policy._compose_contents[content_index])
+            layers.append((layer_id, Policy._load_plain_policy_text(plain_text, json_output=policy._json_output)))
+
+        # All layers must agree on direction; mixing client and server policies is not allowed.
+        is_server = layers[0][1].is_server_policy()
+        for layer_id, layer_policy in layers:
+            if layer_policy.is_server_policy() != is_server:
+                raise ValueError('all layers in a composition must be either client policies or server policies, but layer %s differs' % layer_id)
+
+        policy._composed_layers = layers
+        policy._is_composed = True
+        policy._server_policy = is_server
+        policy._name = policy._compose_flag
+        # Plain fields are not meaningful on a composition; clear anything that slipped through.
+        policy._version = None
+
+
+    @staticmethod
+    def compose(name: str, layers: Dict[str, str]) -> str:
+        '''Combines several plain policy texts into one composition policy text, preserving each layer's id.
+
+        Every layer is an independent plain policy; a target passes only if it passes every layer under that
+        layer's own matching rules.  Errors reported by evaluation carry the ids of the layers that raised them.'''
+
+        if not isinstance(name, str) or len(name) == 0:
+            raise ValueError('composition name must be a non-empty string')
+        if '\n' in name or '\r' in name:
+            raise ValueError('composition name must not contain newlines')
+        if not isinstance(layers, dict) or len(layers) == 0:
+            raise ValueError('layers must be a non-empty dictionary mapping layer ids to plain policy text')
+
+        # Validate every layer id up front (before sorting, since non-string keys are not sortable), then load each
+        # plain policy to ensure it is valid and of the right kind.
+        for layer_id in layers.keys():
+            Policy._validate_layer_id(layer_id)
+        ordered_ids = sorted(layers.keys())
+        is_server: Optional[bool] = None
+        for layer_id in ordered_ids:
+            text = layers[layer_id]
+            if not isinstance(text, str):
+                raise ValueError('the policy text for layer %s must be a string' % layer_id)
+            plain = Policy._load_plain_policy_text(text)
+            if is_server is None:
+                is_server = plain.is_server_policy()
+            elif plain.is_server_policy() != is_server:
+                raise ValueError('all layers in a composition must be either client policies or server policies, but layer %s differs' % layer_id)
+
+        # Emit one content block per distinct policy text (in layer-id order), and one reference per layer.
+        content_index_by_text: Dict[str, int] = {}
+        contents: List[str] = []
+        refs: List[Tuple[str, int]] = []
+        for layer_id in ordered_ids:
+            text = layers[layer_id]
+            if text not in content_index_by_text:
+                content_index_by_text[text] = len(contents)
+                contents.append(text)
+            refs.append((layer_id, content_index_by_text[text]))
+
+        lines = ['#', '# Composed policy "%s"' % name, '#',
+                 '# This file embeds the plain policy text of every layer, so it is self-contained.  Evaluation is',
+                 '# unaffected by later changes to, or removal of, the files the layers were originally read from.',
+                 '# Each error reported by evaluation is tagged with the layer ids that raised it.',
+                 '#',
+                 'compose = %s' % name]
+        for index, text in enumerate(contents):
+            lines.append('%s%d = %s' % (Policy.COMPOSE_CONTENT_PREFIX, index, Policy._encode_layer_text(text)))
+        for layer_id, content_index in refs:
+            lines.append('%s%s = %d' % (Policy.COMPOSE_LAYER_PREFIX, layer_id, content_index))
+        lines.append('')
+
+        return "\n".join(lines)
 
 
     def _append_error(self, mismatched_field: str, expected_required: Optional[List[str]], expected_optional: Optional[List[str]], actual: List[str]) -> None:
@@ -504,6 +709,9 @@ cipher_order.server_to_client = %s
         # Errors are per-evaluation: repeated or interleaved evaluations of the same policy never accumulate stale results.
         self._errors = []
 
+        if self._is_composed:
+            return self._evaluate_composed(banner, kex)
+
         ret = True
 
         banner_str = str(banner)
@@ -650,31 +858,36 @@ cipher_order.server_to_client = %s
         return ret, error_list, error_str
 
 
-    def _get_errors(self) -> Tuple[List[Any], str]:
-        '''Returns the list of errors, along with the string representation of those errors.'''
+    def _format_error(self, e: Dict[str, Any]) -> str:
+        '''Returns the human-readable text for a single error struct, honoring this policy's matching rules.'''
 
         all_subset_and_reordering_semicolon = "; subset and/or reordering allowed" if self._allow_algorithm_subset_and_reordering else "; exact match"
         all_subset_and_reordering_parens = " (subset and/or reordering allowed)" if self._allow_algorithm_subset_and_reordering else ""
         hostkey_subset_and_reordering_semicolon = "; subset and/or reordering allowed" if self._allow_hostkey_subset_and_reordering else "; exact match"
         hostkey_subset_and_reordering_parens = " (subset and/or reordering allowed)" if self._allow_hostkey_subset_and_reordering else ""
 
+        subset_and_reordering_semicolon = hostkey_subset_and_reordering_semicolon if e["mismatched_field"] == "Host keys" else all_subset_and_reordering_semicolon
+        subset_and_reordering_parens = hostkey_subset_and_reordering_parens if e["mismatched_field"] == "Host keys" else all_subset_and_reordering_parens
+
+        e_str = "  * %s did not match.\n" % e['mismatched_field']
+
+        if ('expected_optional' in e) and (e['expected_optional'] != ['']):
+            e_str += "    - Expected (required%s): %s\n    - Expected (optional): %s\n" % (subset_and_reordering_semicolon, Policy._normalize_error_field(e['expected_required']), Policy._normalize_error_field(e['expected_optional']))
+            spacer = '              '
+        else:
+            e_str += "    - Expected%s: %s\n" % (subset_and_reordering_parens, Policy._normalize_error_field(e['expected_required']))
+            spacer = '   '
+        e_str += "    - Actual:%s%s\n" % (spacer, Policy._normalize_error_field(e['actual']))
+
+        return e_str
+
+
+    def _get_errors(self) -> Tuple[List[Any], str]:
+        '''Returns the list of errors, along with the string representation of those errors.'''
+
         error_list = []
-        spacer = ''
         for e in self._errors:
-
-            subset_and_reordering_semicolon = hostkey_subset_and_reordering_semicolon if e["mismatched_field"] == "Host keys" else all_subset_and_reordering_semicolon
-            subset_and_reordering_parens = hostkey_subset_and_reordering_parens if e["mismatched_field"] == "Host keys" else all_subset_and_reordering_parens
-
-            e_str = "  * %s did not match.\n" % e['mismatched_field']
-
-            if ('expected_optional' in e) and (e['expected_optional'] != ['']):
-                e_str += "    - Expected (required%s): %s\n    - Expected (optional): %s\n" % (subset_and_reordering_semicolon, Policy._normalize_error_field(e['expected_required']), Policy._normalize_error_field(e['expected_optional']))
-                spacer = '              '
-            else:
-                e_str += "    - Expected%s: %s\n" % (subset_and_reordering_parens, Policy._normalize_error_field(e['expected_required']))
-                spacer = '   '
-            e_str += "    - Actual:%s%s\n" % (spacer, Policy._normalize_error_field(e['actual']))
-            error_list.append(e_str)
+            error_list.append(self._format_error(e))
 
         error_list.sort()  # To ensure repeatable results for testing.
 
@@ -683,6 +896,51 @@ cipher_order.server_to_client = %s
             error_str = "\n".join(error_list)
 
         return self._errors, error_str
+
+
+    @staticmethod
+    def _error_identity(e: Dict[str, Any]) -> Tuple[Any, ...]:
+        '''Returns a hashable key that is equal for two error structs only when their content is identical.'''
+        return (e.get('mismatched_field'), tuple(e.get('expected_required') or ['']), tuple(e.get('expected_optional') or ['']), tuple(e.get('actual') or []))
+
+
+    def _evaluate_composed(self, banner: Optional['Banner'], kex: Optional['SSH2_Kex']) -> Tuple[bool, List[Any], str]:
+        '''Evaluates each layer against the target, merging identical errors and recording the layers that raised them.'''
+
+        ret = True
+
+        # Errors keyed by an identity that is equal only when the structured content is identical.  Layers are
+        # visited in sorted layer-id order, so the merged result never depends on the order layers were supplied.
+        merged: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+        formatted: Dict[Tuple[Any, ...], str] = {}
+
+        for layer_id, layer_policy in self._composed_layers:
+            layer_passed, layer_errors, _ = layer_policy.evaluate(banner, kex)
+            if not layer_passed:
+                ret = False
+            for e in layer_errors:
+                identity = Policy._error_identity(e)
+                if identity not in merged:
+                    merged_error: Dict[str, Any] = {k: v for k, v in e.items() if k != 'layers'}
+                    merged_error['layers'] = []
+                    merged[identity] = merged_error
+                    formatted[identity] = layer_policy._format_error(e)  # pylint: disable=protected-access
+                cast(List[str], merged[identity]['layers']).append(layer_id)
+
+        # Sort each error's layer list, annotate its text with those layers, and sort the final output for repeatability.
+        entries: List[Tuple[str, Dict[str, Any]]] = []
+        for identity, merged_error in merged.items():
+            # A single layer may raise the same error more than once; list each layer only once.
+            merged_error['layers'] = sorted(set(cast(List[str], merged_error['layers'])))
+            layers_line = "    - Layers: %s\n" % ", ".join(cast(List[str], merged_error['layers']))
+            entries.append((formatted[identity] + layers_line, merged_error))
+
+        entries.sort(key=lambda item: item[0])
+        error_list = [entry[1] for entry in entries]
+        error_str = "\n".join(entry[0] for entry in entries)
+
+        self._errors = error_list
+        return ret, error_list, error_str
 
 
     def get_name_and_version(self) -> str:

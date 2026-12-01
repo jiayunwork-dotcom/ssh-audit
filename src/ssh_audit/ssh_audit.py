@@ -751,6 +751,60 @@ def make_policy(aconf: AuditConf, banner: Optional['Banner'], kex: Optional['SSH
         print(err)
 
 
+def compose_policy_files(compose_args: List[str]) -> int:
+    '''Handles --compose-policy: writes a composed policy to the first argument, using the remaining "ID=PATH" arguments as layers.  Returns an exit code.'''
+
+    def fail(msg: str) -> int:
+        print("Error: %s" % msg, file=sys.stderr)
+        return 1
+
+    if len(compose_args) == 0:
+        return fail('--compose-policy requires an output path and at least one ID=PATH layer argument')
+
+    # The first argument is the output path; the rest are "ID=PATH" layer references.
+    out_path = compose_args[0]
+    layer_args = compose_args[1:]
+
+    # The composition name is the output file's basename with its last extension removed.
+    name = os.path.splitext(os.path.basename(out_path))[0]
+
+    if len(layer_args) == 0:
+        return fail('--compose-policy requires at least one ID=PATH layer argument')
+
+    layer_texts: Dict[str, str] = {}
+    for layer_arg in layer_args:
+        if '=' not in layer_arg:
+            return fail('layer must be given as ID=PATH: %s' % layer_arg)
+        layer_id, layer_path = layer_arg.split('=', 1)
+        if len(layer_id) == 0 or len(layer_path) == 0:
+            return fail('layer must be given as ID=PATH: %s' % layer_arg)
+        if layer_id in layer_texts:
+            return fail('duplicate layer id: %s' % layer_id)
+        try:
+            with open(layer_path, 'r', encoding='utf-8') as f:
+                layer_texts[layer_id] = f.read()
+        except (OSError, UnicodeDecodeError) as e:
+            return fail('could not read policy file %s: %s' % (layer_path, str(e)))
+
+    # Build the composition in memory first, so a validation failure never touches the output file.
+    try:
+        policy_text = Policy.compose(name, layer_texts)
+    except ValueError as e:
+        return fail(str(e))
+
+    # Create the output file exclusively: if it already exists, leave the original untouched and fail.
+    try:
+        with open(out_path, 'x', encoding='utf-8') as f:
+            f.write(policy_text)
+    except FileExistsError:
+        return fail('output file already exists: %s' % out_path)
+    except OSError as e:
+        return fail('could not write output file %s: %s' % (out_path, str(e)))
+
+    print("Wrote composed policy to %s.  Run a policy scan with -P %s." % (out_path, out_path))
+    return exitcodes.GOOD
+
+
 def process_commandline(out: OutputBuffer, args: List[str]) -> 'AuditConf':  # pylint: disable=too-many-statements
     # pylint: disable=too-many-branches
     aconf = AuditConf()
@@ -791,6 +845,7 @@ def process_commandline(out: OutputBuffer, args: List[str]) -> 'AuditConf':  # p
 
     # Add long options to the parser
     parser.add_argument("--conn-rate-test", action="store", dest="conn_rate_test", metavar="N[:max_rate]", type=str, default=None, help="perform a connection rate test (useful for collecting metrics related to susceptibility of the DHEat vuln). Testing is conducted with N concurrent sockets with an optional maximum rate of connections per second")
+    parser.add_argument("--compose-policy", action="store", dest="compose_policy", metavar="OUT ID=PATH...", type=str, nargs="*", default=None, help="combine several plain policy files into one composed policy written to OUT (the composition name is OUT's basename without its last extension). Each layer is given as ID=PATH, where ID is made of ASCII letters, digits, or hyphens. Every layer is embedded in the output, so evaluation is unaffected if the source files later change or are removed")
     parser.add_argument("--dheat", action="store", dest="dheat", metavar="N[:kex[:e_len]]", type=str, default=None, help="continuously perform the DHEat DoS attack (CVE-2002-20001) against the target using N concurrent sockets.  Optionally, a specific key exchange algorithm can be specified instead of allowing it to be automatically chosen.  Additionally, a small length of the fake e value sent to the server can be chosen for a more efficient attack (such as 4).")
     parser.add_argument("--get-hardening-guide", action="store", metavar="platform", dest="get_hardening_guide", type=str, default=None, help="retrieves the hardening guide for the specified platform name (use --list-hardening-guides to see list of available guides).")
     parser.add_argument("--list-hardening-guides", action="store_true", dest="list_hardening_guides", default=False, help="list all official, built-in hardening guides for common systems.  Their full names can then be passed to --get-hardening-guide.  Add -v to this option to view hardening guide change logs and prior versions.")
@@ -843,6 +898,9 @@ def process_commandline(out: OutputBuffer, args: List[str]) -> 'AuditConf':  # p
 
         if argument.conn_rate_test is not None:
             aconf.conn_rate_test = argument.conn_rate_test
+
+        if argument.compose_policy is not None:
+            sys.exit(compose_policy_files(argument.compose_policy))
 
         if argument.debug is True:
             aconf.debug = True

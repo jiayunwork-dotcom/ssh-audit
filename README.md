@@ -45,7 +45,8 @@ usage: ssh-audit.py [-h] [-4] [-6] [-b] [-c] [-d]
                     [-j] [-l {info,warn,fail}] [-L] [-M custom_policy.txt]
                     [-m] [-n] [-P "Built-In Policy Name" / custom_policy.txt]
                     [-p N] [-T targets.txt] [-t N] [-v]
-                    [--conn-rate-test N[:max_rate]] [--dheat N[:kex[:e_len]]]
+                    [--conn-rate-test N[:max_rate]] [--compose-policy OUT ID=PATH...]
+                    [--dheat N[:kex[:e_len]]]
                     [--get-hardening-guide platform] [--list-hardening-guides]
                     [--lookup alg1[,alg2,...]] [--skip-rate-test]
                     [--socks5 host:port] [--threads N]
@@ -106,6 +107,14 @@ optional arguments:
                         metrics related to susceptibility of the DHEat vuln).
                         Testing is conducted with N concurrent sockets with an
                         optional maximum rate of connections per second
+  --compose-policy OUT ID=PATH...
+                        combine several plain policy files into one composed
+                        policy written to OUT (the composition name is OUT's
+                        basename without its last extension). Each layer is
+                        given as ID=PATH, where ID is made of ASCII letters,
+                        digits, or hyphens. Every layer is embedded in the
+                        output, so evaluation is unaffected if the source files
+                        later change or are removed
   --dheat N[:kex[:e_len]]
                         continuously perform the DHEat DoS attack
                         (CVE-2002-20001) against the target using N concurrent
@@ -190,6 +199,13 @@ To create a policy based on a target server (which can be manually edited):
 ssh-audit -M new_policy.txt targetserver
 ```
 
+To combine an organizational baseline with a business-line override into one self-contained policy, then audit against it:
+```
+ssh-audit --compose-policy handoff.policy base=policies/org.txt strict=policies/business.txt
+ssh-audit -P handoff.policy targetserver
+```
+A target passes only if it passes every layer under that layer's own rules. Each reported error is tagged with the layer ID(s) that raised it (in `-j` JSON output, the `errors` entries carry a `layers` field); identical errors from several layers are merged into one entry, while same-field errors with differing content stay separate. Because every layer's plain policy text is embedded in the output, re-evaluating the composition does not depend on the source files, even if they are changed or deleted. The same composition can be built in Python: `Policy.compose(name, {'base': text, 'strict': text})` returns the policy text, which can be loaded with `Policy(policy_data=text)` (or `Policy(policy_file=path)`) and evaluated with `Policy.evaluate(banner, kex)`.
+
 To run the DHEat CPU exhaustion DoS attack ([CVE-2002-20001](https://nvd.nist.gov/vuln/detail/CVE-2002-20001)) against a target using 10 concurrent sockets:
 ```
 ssh-audit --dheat=10 targetserver
@@ -254,6 +270,7 @@ For convenience, a web front-end on top of the command-line tool is available at
 ## ChangeLog
 
 ### v3.9.1-dev
+ - Added policy composition (`Policy.compose(name, layers)` and the `--compose-policy OUT ID=PATH...` command), which embeds several plain policies as independent layers into one self-contained file. Evaluation requires every layer to pass under its own rules, and each reported error carries the layer ID(s) that raised it (merged when identical, kept separate when the content differs); the result is independent of layer argument order and unaffected by later changes to the source files.
  - **BIG NEWS:** Researchers at Anthropic [have discovered the source of the NIST P-curve parameters!](https://www.anthropic.com/research/ecdsa-curve-origins) For almost 30 years, the origin of these parameters have been undefined, which cast doubt on the security of these well-used curves. Some (including me) believed it was plausible that the mystery curve parameters were chosen as part of an intentional back door planted by the U.S. National Security Agency (NSA). While the NSA was indeed involved with the design of these curves, these new results from Anthropic prove that an intentional back door was never planted! This is great news for all of us in the security community! As for ssh-audit, it will no longer flag the P-curves as security failures. Being designed in the late 1990's, they are not post-quantum (PQ) safe, so on their own they will trigger PQ warnings. However in hybrid constructions, they will be considered good. 🥳
  - Added support for Python 3.15.
  - Fixed a perhaps rare crash when performing connection rate tests during standard audits.

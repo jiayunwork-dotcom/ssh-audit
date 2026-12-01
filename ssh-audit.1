@@ -132,6 +132,11 @@ Disable color output.  Automatically set when the NO_COLOR environment variable 
 The TCP port to connect to when auditing a server, or the port to listen on when auditing a client.
 
 .TP
+.B \-\-compose\-policy=<OUT> <ID=PATH>...
+.br
+Combines several plain policy files into one composed policy written to OUT.  Each layer is given as ID=PATH, where ID is a non-empty string of ASCII letters, digits, or hyphens; duplicate IDs are rejected.  The composition name is OUT's basename with its last extension removed.  Every layer's plain policy text is embedded in the output, so the composition stays self-contained: re-evaluating it later does not depend on the source files, even if they are changed or deleted.  All layers must be either client policies or server policies.  A target passes only if it passes every layer under that layer's own exact-match, subset, ordering, optionality, and size rules.  Errors are reported per layer: identical errors raised by several layers are merged into one entry (with a \fBlayers\fP field, or a "Layers:" line in text output) listing the IDs that raised it, while errors on the same field with differing content remain separate.  The command exits 0 on success, or 1 on an invalid/duplicate argument, an unreadable source file, an invalid layer, or an OUT that already exists; in every failure case OUT is left untouched.  See also -P/\-\-policy to evaluate the result.
+
+.TP
 .B -P, \-\-policy=<"built-in policy name" | path/to/custom_policy.txt>
 .br
 Runs a policy audit against a target using the specified policy (see \fBPOLICY AUDIT\fP section for detailed description of this mode of operation).  Combine with -c/--client-audit to audit a client configuration instead of a server.  Use -L/--list-policies to list all official, built-in policies for common systems.
@@ -272,6 +277,26 @@ To create a policy based on a target server (which can be manually edited; see o
 .RS
 .nf
 ssh-audit -M new_policy.txt targetserver
+.fi
+.RE
+
+.LP
+To combine an organizational baseline and a business-line override into a single, self-contained policy, then audit with it:
+.RS
+.nf
+ssh-audit --compose-policy handoff.policy base=policies/org.txt strict=policies/business.txt
+ssh-audit -P handoff.policy targetserver
+.fi
+.RE
+
+.LP
+The same composition can also be built from the Python API (Policy.compose(name, layers) returns the policy text):
+.RS
+.nf
+from ssh_audit.policy import Policy
+text = Policy.compose('handoff', {'base': open('org.txt').read(), 'strict': open('business.txt').read()})
+policy = Policy(policy_data=text)
+passed, errors, error_str = policy.evaluate(banner, kex)
 .fi
 .RE
 
